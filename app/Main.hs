@@ -1,9 +1,12 @@
 {-# LANGUAGE OverloadedStrings #-}
 module Main (main) where
 
+import qualified Control.Exception as E
+
 import           Control.Monad (forever)
 import qualified Data.ByteString.Char8 as BC
 import           Network.Socket
+import           Network.Socket.ByteString (recv, sendAll)
 import           System.IO (BufferMode (NoBuffering), hSetBuffering, stdout, stderr)
 
 main :: IO ()
@@ -24,6 +27,11 @@ main = do
     addrInfo <- getAddrInfo Nothing (Just host) (Just port)
 
     serverSocket <- socket (addrFamily $ head addrInfo) Stream defaultProtocol
+
+    -- extra settings directly from the documentation
+    setSocketOption serverSocket ReuseAddr 1
+    withFdSocket serverSocket setCloseOnExecIfNeeded
+
     bind serverSocket $ addrAddress $ head addrInfo
     listen serverSocket 5
 
@@ -33,4 +41,9 @@ main = do
         BC.putStrLn $ "Accepted connection from " <> BC.pack (show clientAddr) <> "."
         -- Handle the clientSocket as needed...
 
+        msg <- recv clientSocket 1024
+        sendAll clientSocket emptyOK
+
         close clientSocket
+
+emptyOK = "HTTP/1.1 200 OK\r\n\r\n"
