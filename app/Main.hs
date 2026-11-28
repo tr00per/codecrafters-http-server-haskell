@@ -6,7 +6,7 @@ import           Control.Arrow (first)
 import qualified Control.Exception as E
 import           Control.Monad (forever)
 import qualified Data.ByteString.Char8 as BC
-import           Data.List (isPrefixOf)
+import           Data.List (isPrefixOf, stripPrefix)
 import           Network.Socket
 import           Network.Socket.ByteString (recv, sendAll)
 import           System.IO (BufferMode (NoBuffering), hSetBuffering, stdout, stderr)
@@ -44,7 +44,7 @@ main = do
 
   forever $ do
     (clientSocket, clientAddr) <- accept serverSocket
-    BC.putStrLn $ "Accepted connection from " <> BC.pack (show clientAddr) <> "."
+    putStrLn $ "Accepted connection from " <> show clientAddr
 
     clientInteraction clientSocket `E.finally` close clientSocket
 
@@ -57,15 +57,31 @@ clientInteraction clientSocket = do
   let request = parseRequest msg
   print request
 
-  if reqPath request == "/"
-    then sendAll clientSocket respond200
-    else sendAll clientSocket respond404
+  sendAll clientSocket $ dispatchOnPath request
 
-respond200 :: BC.ByteString
-respond200 = "HTTP/1.1 200 OK\r\n\r\n"
+dispatchOnPath :: Request -> BC.ByteString
+dispatchOnPath req
+  | reqPath req == "/"
+    = empty200
+  | "/echo/" `isPrefixOf` reqPath req
+    = echo req
+  | otherwise
+    = empty404
 
-respond404 :: BC.ByteString
-respond404 = "HTTP/1.1 404 Not Found\r\n\r\n"
+empty200 :: BC.ByteString
+empty200 = "HTTP/1.1 200 OK\r\n\r\n"
+
+empty404 :: BC.ByteString
+empty404 = "HTTP/1.1 404 Not Found\r\n\r\n"
+
+plain200 :: String -> BC.ByteString
+plain200 body = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+              <> BC.pack (show $ length body)
+              <> "\r\n\r\n"
+              <> BC.pack body
+
+echo :: Request -> BC.ByteString
+echo req = plain200 $ "/echo/" `dropPrefix` reqPath req
 
 parseRequest :: BC.ByteString -> Request
 parseRequest inp = Request method path headers body'
@@ -77,7 +93,13 @@ parseRequest inp = Request method path headers body'
     path = top !! 1
 
     (headers, body) = span (/= "") $ drop 1 inp'
-    body' = unlines $ drop 1 body
+    body' = unlines body
+
+-- | Drop the profix, if it's there, or return the original string
+dropPrefix :: String -> String -> String
+dropPrefix prefix inp
+  | Just stripped <- prefix `stripPrefix` inp = stripped
+  | otherwise                                 = inp
 
 -- | Stolen from the 'extra' package
 splitOn :: Eq a => [a] -> [a] -> [[a]]
