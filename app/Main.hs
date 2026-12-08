@@ -1,4 +1,5 @@
 {-# OPTIONS -Wall -Werror #-}
+{-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
 module Main (main) where
 
@@ -6,7 +7,8 @@ import           Control.Arrow (first)
 import qualified Control.Exception as E
 import           Control.Monad (forever)
 import qualified Data.ByteString.Char8 as BC
-import           Data.List (isPrefixOf, stripPrefix)
+import           Data.Maybe (fromMaybe)
+import           Data.List ((!?), find, isPrefixOf, isSuffixOf, stripPrefix)
 import           Network.Socket
 import           Network.Socket.ByteString (recv, sendAll)
 import           System.IO (BufferMode (NoBuffering), hSetBuffering, stdout, stderr)
@@ -57,7 +59,9 @@ clientInteraction clientSocket = do
   let request = parseRequest msg
   print request
 
-  sendAll clientSocket $ dispatchOnPath request
+  let resp = dispatchOnPath request
+  putStrLn (BC.unpack resp)
+  sendAll clientSocket resp
 
 dispatchOnPath :: Request -> BC.ByteString
 dispatchOnPath req
@@ -65,6 +69,8 @@ dispatchOnPath req
     = empty200
   | "/echo/" `isPrefixOf` reqPath req
     = echo req
+  | "/user-agent" `isSuffixOf` reqPath req
+    = echoUA req
   | otherwise
     = empty404
 
@@ -83,19 +89,27 @@ plain200 body = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 
 echo :: Request -> BC.ByteString
 echo req = plain200 $ "/echo/" `dropPrefix` reqPath req
 
+echoUA :: Request -> BC.ByteString
+echoUA req = plain200 $ fromMaybe "" $ findHeader req "User-Agent"
+
 parseRequest :: BC.ByteString -> Request
 parseRequest inp = Request method path headers body'
   where
     inp' = splitOn "\r\n" $ BC.unpack inp
-    top = words $ inp' !! 0
+    top = maybe [] words $ inp' !? 0
 
-    method = top !! 0
-    path = top !! 1
+    method = fromMaybe "?" $ top !? 0
+    path = fromMaybe "?" $ top !? 1
 
     (headers, body) = span (/= "") $ drop 1 inp'
     body' = unlines body
 
--- | Drop the profix, if it's there, or return the original string
+findHeader :: Request -> String -> Maybe String
+findHeader Request{reqHeaders} key = dropPrefix header <$> find (isPrefixOf header) reqHeaders
+  where
+    header = key <> ": "
+
+-- | Drop the prefix, if it's there, or return the original string
 dropPrefix :: String -> String -> String
 dropPrefix prefix inp
   | Just stripped <- prefix `stripPrefix` inp = stripped
