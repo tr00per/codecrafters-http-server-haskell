@@ -4,8 +4,9 @@
 module Main (main) where
 
 import           Control.Arrow (first)
+import qualified Control.Concurrent as CC (forkIO)
 import qualified Control.Exception as E
-import           Control.Monad (forever)
+import           Control.Monad (forever, void)
 import qualified Data.ByteString.Char8 as BC
 import           Data.Maybe (fromMaybe)
 import           Data.List ((!?), find, isPrefixOf, isSuffixOf, stripPrefix)
@@ -48,7 +49,8 @@ main = do
     (clientSocket, clientAddr) <- accept serverSocket
     putStrLn $ "Accepted connection from " <> show clientAddr
 
-    clientInteraction clientSocket `E.finally` close clientSocket
+    void $ CC.forkIO $
+      clientInteraction clientSocket `E.finally` close clientSocket
 
 clientInteraction :: Socket -> IO ()
 clientInteraction clientSocket = do
