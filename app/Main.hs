@@ -1,6 +1,9 @@
 {-# OPTIONS -Wall -Werror #-}
 {-# LANGUAGE NamedFieldPuns #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RecordWildCards #-}
+{-# LANGUAGE ViewPatterns #-}
+{-# LANGUAGE ScopedTypeVariables #-}
 module Main (main) where
 
 import           Control.Arrow (first)
@@ -9,10 +12,24 @@ import qualified Control.Exception as E
 import           Control.Monad (forever, void)
 import qualified Data.ByteString.Char8 as BC
 import           Data.Maybe (fromMaybe)
-import           Data.List ((!?), find, isPrefixOf, isSuffixOf, stripPrefix)
+import           Data.List ((!?), elemIndex, find, isPrefixOf, isSuffixOf, stripPrefix)
 import           Network.Socket
 import           Network.Socket.ByteString (recv, sendAll)
-import           System.IO (BufferMode (NoBuffering), hSetBuffering, stdout, stderr)
+import           System.Environment (getArgs)
+import           System.IO (BufferMode (NoBuffering), hSetBuffering, stdout, stderr, withBinaryFile, IOMode (ReadMode))
+import Control.Exception (try)
+
+--------------------------------------------------------------------------------
+-- Structures
+--------------------------------------------------------------------------------
+
+data Config
+  = Config
+  { cfgHost :: String
+  , cfgPort :: Int
+  , cfgFiles :: Maybe String
+  }
+  deriving Show
 
 data Request
   = Request
@@ -23,19 +40,30 @@ data Request
   }
   deriving Show
 
+parseConfig :: [String] -> Config
+parseConfig args = Config{..}
+  where
+    cfgHost = "127.0.0.1"
+    cfgPort = maybe 4221 read $ findArg "port" args
+    cfgFiles = findArg "directory" args
+
+--------------------------------------------------------------------------------
+-- MAIN
+--------------------------------------------------------------------------------
+
 main :: IO ()
 main = do
   hSetBuffering stdout NoBuffering
   hSetBuffering stderr NoBuffering
 
-  BC.putStrLn "Logs from your program will appear here"
+  args <- getArgs
 
-  let host = "127.0.0.1"
-      port = "4221"
+  let cfg = parseConfig args
+  print cfg
 
-  BC.putStrLn $ "Listening on " <> BC.pack host <> ":" <> BC.pack port
+  BC.putStrLn $ "Listening on " <> BC.pack (cfgHost cfg) <> ":" <> BC.pack (show $ cfgPort cfg)
 
-  (addrInfo:_) <- getAddrInfo Nothing (Just host) (Just port)
+  (addrInfo:_) <- getAddrInfo Nothing (Just $ cfgHost cfg) (Just $ show $ cfgPort cfg)
 
   serverSocket <- socket (addrFamily addrInfo) Stream defaultProtocol
 
@@ -50,10 +78,10 @@ main = do
     putStrLn $ "Accepted connection from " <> show clientAddr
 
     void $ CC.forkIO $
-      clientInteraction clientSocket `E.finally` close clientSocket
+      clientInteraction cfg clientSocket `E.finally` close clientSocket
 
-clientInteraction :: Socket -> IO ()
-clientInteraction clientSocket = do
+clientInteraction :: Config -> Socket -> IO ()
+clientInteraction cfg clientSocket = do
   setSocketOption clientSocket RecvTimeOut 60
   setSocketOption clientSocket SendTimeOut 60
 
@@ -61,20 +89,26 @@ clientInteraction clientSocket = do
   let request = parseRequest msg
   print request
 
-  let resp = dispatchOnPath request
+  resp <- dispatchOnPath cfg request
   putStrLn (BC.unpack resp)
   sendAll clientSocket resp
 
-dispatchOnPath :: Request -> BC.ByteString
-dispatchOnPath req
+dispatchOnPath :: Config -> Request -> IO BC.ByteString
+dispatchOnPath cfg req
   | reqPath req == "/"
-    = empty200
+    = pure empty200
   | "/echo/" `isPrefixOf` reqPath req
-    = echo req
+    = pure $ echo req
   | "/user-agent" `isSuffixOf` reqPath req
-    = echoUA req
+    = pure $ echoUA req
+  | "/files/" `isPrefixOf` reqPath req
+    = serveFile cfg req
   | otherwise
-    = empty404
+    = pure $ empty404
+
+--------------------------------------------------------------------------------
+-- Responses
+--------------------------------------------------------------------------------
 
 empty200 :: BC.ByteString
 empty200 = "HTTP/1.1 200 OK\r\n\r\n"
@@ -87,6 +121,16 @@ plain200 body = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 
               <> BC.pack (show $ length body)
               <> "\r\n\r\n"
               <> BC.pack body
+
+file200 :: BC.ByteString -> BC.ByteString
+file200 body = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+             <> BC.pack (show $ BC.length body)
+             <> "\r\n\r\n"
+             <> body
+
+--------------------------------------------------------------------------------
+-- Handlers
+--------------------------------------------------------------------------------
 
 echo :: Request -> BC.ByteString
 echo req = plain200 $ "/echo/" `dropPrefix` reqPath req
@@ -105,6 +149,25 @@ parseRequest inp = Request method path headers body'
 
     (headers, body) = span (/= "") $ drop 1 inp'
     body' = unlines body
+
+serveFile :: Config -> Request -> IO BC.ByteString
+serveFile (cfgFiles -> Nothing) _ = do
+  putStrLn "File serving dir wasn't specified."
+  pure empty404
+serveFile (cfgFiles -> Just fileRoot) req = do
+  let target = "/files/" `dropPrefix` reqPath req
+  -- some sanitization of the target path would be nice...
+  contents <- try $ withBinaryFile (fileRoot <> "/" <> target) ReadMode BC.hGetContents
+  case contents of
+    Left (_ :: IOError) -> pure empty404
+    Right x             -> pure $ file200 x
+
+--------------------------------------------------------------------------------
+-- Utils
+--------------------------------------------------------------------------------
+
+findArg :: String -> [String] -> Maybe String
+findArg name args = ((args !?) . (+1)) =<< (elemIndex ("--" <> name) args)
 
 findHeader :: Request -> String -> Maybe String
 findHeader Request{reqHeaders} key = dropPrefix header <$> find (isPrefixOf header) reqHeaders
@@ -129,3 +192,17 @@ breakOn :: Eq a => [a] -> [a] -> ([a], [a])
 breakOn needle haystack | needle `isPrefixOf` haystack = ([], haystack)
 breakOn _ [] = ([], [])
 breakOn needle (x:xs) = first (x:) $ breakOn needle xs
+
+{- TODO
+
+Access log
+
+%h	Remote hostname or IP address
+%l	Remote logname, if available
+%u	Authenticated username, if available
+%t	Time of the request
+%r	Request line, such as method, path, and protocol
+%>s	Final HTTP status code
+%b	Response size in bytes
+
+-}
