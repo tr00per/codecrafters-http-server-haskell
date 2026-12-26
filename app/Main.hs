@@ -16,8 +16,7 @@ import           Data.List ((!?), elemIndex, find, isPrefixOf, isSuffixOf, strip
 import           Network.Socket
 import           Network.Socket.ByteString (recv, sendAll)
 import           System.Environment (getArgs)
-import           System.IO (BufferMode (NoBuffering), hSetBuffering, stdout, stderr, withBinaryFile, IOMode (ReadMode))
-import Control.Exception (try)
+import           System.IO (BufferMode (NoBuffering), hSetBuffering, stdout, stderr)
 
 --------------------------------------------------------------------------------
 -- Structures
@@ -102,7 +101,9 @@ dispatchOnPath cfg req
   | "/user-agent" `isSuffixOf` reqPath req
     = pure $ echoUA req
   | "/files/" `isPrefixOf` reqPath req
-    = serveFile cfg req
+    = case reqMethod req of
+        "POST" -> saveFile cfg req
+        _      -> serveFile cfg req
   | otherwise
     = pure $ empty404
 
@@ -113,8 +114,17 @@ dispatchOnPath cfg req
 empty200 :: BC.ByteString
 empty200 = "HTTP/1.1 200 OK\r\n\r\n"
 
+empty400 :: BC.ByteString
+empty400 = "HTTP/1.1 400 Nad Request\r\n\r\n"
+
 empty404 :: BC.ByteString
 empty404 = "HTTP/1.1 404 Not Found\r\n\r\n"
+
+empty201 :: BC.ByteString
+empty201 = "HTTP/1.1 201 Created\r\n\r\n"
+
+empty503 :: BC.ByteString
+empty503 = "HTTP/1.1 503 Service Unavailable\r\n\r\n"
 
 plain200 :: String -> BC.ByteString
 plain200 body = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
@@ -148,7 +158,7 @@ parseRequest inp = Request method path headers body'
     path = fromMaybe "?" $ top !? 1
 
     (headers, body) = span (/= "") $ drop 1 inp'
-    body' = unlines body
+    body' = unlines $ drop 1 body
 
 serveFile :: Config -> Request -> IO BC.ByteString
 serveFile (cfgFiles -> Nothing) _ = do
@@ -157,10 +167,24 @@ serveFile (cfgFiles -> Nothing) _ = do
 serveFile (cfgFiles -> Just fileRoot) req = do
   let target = "/files/" `dropPrefix` reqPath req
   -- some sanitization of the target path would be nice...
-  contents <- try $ withBinaryFile (fileRoot <> "/" <> target) ReadMode BC.hGetContents
+  contents <- E.try $ BC.readFile (fileRoot <> "/" <> target)
   case contents of
     Left (_ :: IOError) -> pure empty404
     Right x             -> pure $ file200 x
+
+saveFile :: Config -> Request -> IO BC.ByteString
+saveFile (cfgFiles -> Nothing) _ = do
+  putStrLn "File serving dir wasn't specified."
+  pure empty503
+saveFile (cfgFiles -> Just fileRoot) req = do
+  let size = maybe (0 :: Int) read $ findHeader req "Content-Length"
+      is = headerIs req
+      target = "/files/" `dropPrefix` reqPath req -- lacks sanitization of the target path
+  if "Content-Type" `is` "application/octet-stream" && size > 0
+    then do
+      BC.writeFile (fileRoot <> "/" <> target) (BC.pack $ take size $ reqBody req)
+      pure empty201
+    else pure empty400
 
 --------------------------------------------------------------------------------
 -- Utils
@@ -173,6 +197,9 @@ findHeader :: Request -> String -> Maybe String
 findHeader Request{reqHeaders} key = dropPrefix header <$> find (isPrefixOf header) reqHeaders
   where
     header = key <> ": "
+
+headerIs :: Request -> String -> String -> Bool
+headerIs req key val = findHeader req key == Just val
 
 -- | Drop the prefix, if it's there, or return the original string
 dropPrefix :: String -> String -> String
